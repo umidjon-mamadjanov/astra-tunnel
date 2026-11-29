@@ -1,0 +1,19 @@
+
+name = "astra-tunnel-gateway"
+main = "src/index.js"
+compatibility_date = "2026-11-29"
+
+workers_dev = true
+
+routes = [
+  { pattern = "gateway.astrahost.bond/*", zone_name = "astrahost.bond" },
+  { pattern = "*.tunnel.astrahost.bond/*", zone_name = "astrahost.bond" }
+]
+
+[[durable_objects.bindings]]
+name = "TUNNELS"
+class_name = "TunnelDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["TunnelDO"]
