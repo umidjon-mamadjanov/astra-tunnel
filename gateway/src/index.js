@@ -1,4 +1,43 @@
+
 const MAX_BODY = 1024 * 1024;
+const DOMAIN = "astrahost.bond";
+
+const RESERVED_NAMES = new Set([
+  "gateway",
+  "www",
+  "api",
+  "admin",
+  "mail",
+  "smtp",
+  "imap",
+  "pop",
+  "ftp",
+  "webmail",
+  "cpanel",
+  "autodiscover",
+  "autoconfig",
+  "ns1",
+  "ns2",
+  "status",
+  "docs",
+  "dashboard",
+  "assets",
+  "cdn",
+  "static",
+  "support",
+  "blog",
+  "dev",
+  "staging",
+  "test",
+  "portal",
+  "app",
+  "auth",
+  "login",
+  "register",
+  "billing",
+  "astra-worker",
+  "astra-email"
+]);
 
 function json(data, status = 200) {
   return Response.json(data, { status });
@@ -10,11 +49,11 @@ function validName(name) {
 
 function encodeBase64(bytes) {
   let binary = "";
-  const chunk = 8192;
+  const chunkSize = 8192;
 
-  for (let i = 0; i < bytes.length; i += chunk) {
+  for (let i = 0; i < bytes.length; i += chunkSize) {
     binary += String.fromCharCode(
-      ...bytes.subarray(i, i + chunk)
+      ...bytes.subarray(i, i + chunkSize)
     );
   }
 
@@ -32,18 +71,23 @@ function decodeBase64(value) {
   return bytes;
 }
 
+function isReserved(name) {
+  return RESERVED_NAMES.has(name);
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const host = url.hostname.toLowerCase();
 
-    // Gateway health check
-    if (host === "gateway.astrahost.bond") {
+    // Central gateway
+    if (host === `gateway.${DOMAIN}`) {
+
       if (url.pathname === "/health") {
         return json({
           service: "astra-tunnel",
           status: "online",
-          version: "0.1.0"
+          version: "0.2.0"
         });
       }
 
@@ -51,21 +95,35 @@ export default {
         return new Response("Not found", { status: 404 });
       }
 
-      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
-        return new Response("WebSocket required", { status: 426 });
+      if (
+        request.headers.get("Upgrade")?.toLowerCase()
+        !== "websocket"
+      ) {
+        return new Response("WebSocket required", {
+          status: 426
+        });
       }
 
       const name = url.searchParams.get("name");
 
-      if (!name || !validName(name)) {
-        return json({ error: "Invalid tunnel name" }, 400);
+      if (
+        !name ||
+        !validName(name) ||
+        isReserved(name)
+      ) {
+        return json({
+          error: "Invalid or reserved tunnel name"
+        }, 400);
       }
 
       if (
+        !env.TUNNEL_TOKEN ||
         request.headers.get("Authorization") !==
         `Bearer ${env.TUNNEL_TOKEN}`
       ) {
-        return json({ error: "Unauthorized" }, 401);
+        return json({
+          error: "Unauthorized"
+        }, 401);
       }
 
       const id = env.TUNNELS.idFromName(name);
@@ -74,8 +132,10 @@ export default {
       return stub.fetch(request);
     }
 
-    // Public tunnel routing
-    const suffix = ".tunnel.astrahost.bond";
+    // Public tunnel:
+    // demo.astrahost.bond -> tunnel "demo"
+
+    const suffix = `.${DOMAIN}`;
 
     if (!host.endsWith(suffix)) {
       return new Response("Unknown host", { status: 404 });
@@ -83,8 +143,16 @@ export default {
 
     const name = host.slice(0, -suffix.length);
 
-    if (!validName(name)) {
-      return new Response("Invalid tunnel", { status: 404 });
+    // Only one-level subdomains are allowed.
+    if (
+      !name ||
+      name.includes(".") ||
+      !validName(name) ||
+      isReserved(name)
+    ) {
+      return new Response("Reserved or invalid subdomain", {
+        status: 404
+      });
     }
 
     const id = env.TUNNELS.idFromName(name);
@@ -104,17 +172,21 @@ export class TunnelDO {
   async fetch(request) {
     const url = new URL(request.url);
 
-    // Client WebSocket connection
+    // Agent WebSocket connection
     if (
-      url.hostname === "gateway.astrahost.bond" &&
+      url.hostname === `gateway.${DOMAIN}` &&
       url.pathname === "/connect"
     ) {
       const pair = new WebSocketPair();
-      const [client, server] = Object.values(pair);
 
-      // One active client per tunnel
+      const client = pair[0];
+      const server = pair[1];
+
+      // Replace previous agent connection.
       for (const ws of this.ctx.getWebSockets()) {
-        ws.close(1012, "Replaced by new connection");
+        try {
+          ws.close(1012, "Replaced by new connection");
+        } catch {}
       }
 
       this.ctx.acceptWebSocket(server);
@@ -130,7 +202,7 @@ export class TunnelDO {
       });
     }
 
-    // Find active tunnel client
+    // Find connected agent
     const agent = this.ctx.getWebSockets().find(ws => {
       try {
         return ws.deserializeAttachment()?.role === "agent";
@@ -140,29 +212,39 @@ export class TunnelDO {
     });
 
     if (!agent) {
-      return new Response("Tunnel offline", { status: 502 });
+      return new Response("Tunnel offline", {
+        status: 502
+      });
     }
 
+    // Read incoming request
     const body = await request.arrayBuffer();
 
     if (body.byteLength > MAX_BODY) {
-      return new Response("Request too large", { status: 413 });
+      return new Response("Request too large", {
+        status: 413
+      });
     }
 
     const id = crypto.randomUUID();
-
     const headers = {};
 
     request.headers.forEach((value, key) => {
-      if (![
+      const lower = key.toLowerCase();
+
+      if ([
         "host",
         "connection",
         "content-length",
         "transfer-encoding",
-        "upgrade"
-      ].includes(key.toLowerCase())) {
-        headers[key] = value;
+        "upgrade",
+        "keep-alive",
+        "trailer"
+      ].includes(lower)) {
+        return;
       }
+
+      headers[key] = value;
     });
 
     const frame = {
@@ -180,7 +262,7 @@ export class TunnelDO {
       result = await new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           this.pending.delete(id);
-          reject(new Error("Timeout"));
+          reject(new Error("Request timeout"));
         }, 25000);
 
         this.pending.set(id, {
@@ -203,11 +285,64 @@ export class TunnelDO {
       });
     }
 
+    const status = result.status || 502;
+
+    if (
+      !Number.isInteger(status) ||
+      status < 200 ||
+      status > 599
+    ) {
+      return new Response("Invalid agent response", {
+        status: 502
+      });
+    }
+
+    let responseBody;
+
+    try {
+      responseBody = decodeBase64(result.body);
+    } catch {
+      return new Response("Invalid response body", {
+        status: 502
+      });
+    }
+
+    if (responseBody.byteLength > MAX_BODY) {
+      return new Response("Response too large", {
+        status: 502
+      });
+    }
+
+    const safeHeaders = new Headers();
+
+    for (const [key, value] of Object.entries(
+      result.headers || {}
+    )) {
+      const lower = key.toLowerCase();
+
+      if ([
+        "connection",
+        "content-length",
+        "transfer-encoding",
+        "upgrade",
+        "keep-alive",
+        "trailer"
+      ].includes(lower)) {
+        continue;
+      }
+
+      safeHeaders.set(key, value);
+    }
+
+    const emptyBodyStatuses = [204, 205, 304];
+
     return new Response(
-      decodeBase64(result.body),
+      emptyBodyStatuses.includes(status)
+        ? null
+        : responseBody,
       {
-        status: result.status || 502,
-        headers: result.headers || {}
+        status,
+        headers: safeHeaders
       }
     );
   }
@@ -252,5 +387,4 @@ export class TunnelDO {
       this.pending.delete(id);
     }
   }
-                        }
-      
+}
