@@ -1,23 +1,36 @@
 
-const MAX_BODY = 1024 * 1024;
 const DOMAIN = "astrahost.bond";
+const MAX_BODY = 1024 * 1024;
+const REQUEST_TIMEOUT = 25000;
+const MAX_PENDING = 100;
 
 const RESERVED_NAMES = new Set([
+  // AstraHost infrastructure
   "gateway",
   "www",
   "api",
   "admin",
+  "edge",
+  "tunnel",
+  "astra-worker",
+  "astra-email",
+
+  // Email services
   "mail",
   "smtp",
   "imap",
   "pop",
-  "ftp",
   "webmail",
-  "cpanel",
   "autodiscover",
   "autoconfig",
+
+  // Infrastructure
   "ns1",
   "ns2",
+  "ftp",
+  "cpanel",
+
+  // Other services
   "status",
   "docs",
   "dashboard",
@@ -34,17 +47,19 @@ const RESERVED_NAMES = new Set([
   "auth",
   "login",
   "register",
-  "billing",
-  "astra-worker",
-  "astra-email"
+  "billing"
 ]);
+
+const NAME_REGEX =
+  /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
 
 function json(data, status = 200) {
   return Response.json(data, { status });
 }
 
 function validName(name) {
-  return /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/.test(name);
+  return typeof name === "string" &&
+    NAME_REGEX.test(name);
 }
 
 function isReserved(name) {
@@ -75,29 +90,38 @@ function decodeBase64(value) {
   return bytes;
 }
 
+// ==========================================
+// MAIN WORKER
+// ==========================================
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const host = url.hostname.toLowerCase();
 
-    // =====================================
+    // --------------------------------------
     // CENTRAL GATEWAY
     // gateway.astrahost.bond
-    // =====================================
+    // --------------------------------------
 
     if (host === `gateway.${DOMAIN}`) {
-
       if (url.pathname === "/health") {
         return json({
           service: "astra-tunnel",
           status: "online",
-          version: "0.2.0"
+          version: "0.2.1"
         });
       }
 
       if (url.pathname !== "/connect") {
         return new Response("Not found", {
           status: 404
+        });
+      }
+
+      if (request.method !== "GET") {
+        return new Response("GET required", {
+          status: 405
         });
       }
 
@@ -110,10 +134,23 @@ export default {
         });
       }
 
+      // Authentication
+      const token = env.TUNNEL_TOKEN;
+
+      if (
+        !token ||
+        request.headers.get("Authorization") !==
+        `Bearer ${token}`
+      ) {
+        return json({
+          error: "Unauthorized"
+        }, 401);
+      }
+
+      // Validate tunnel name
       const name = url.searchParams.get("name");
 
       if (
-        !name ||
         !validName(name) ||
         isReserved(name)
       ) {
@@ -122,26 +159,17 @@ export default {
         }, 400);
       }
 
-      if (
-        !env.TUNNEL_TOKEN ||
-        request.headers.get("Authorization") !==
-        `Bearer ${env.TUNNEL_TOKEN}`
-      ) {
-        return json({
-          error: "Unauthorized"
-        }, 401);
-      }
-
+      // Connect to tunnel Durable Object
       const id = env.TUNNELS.idFromName(name);
       const stub = env.TUNNELS.get(id);
 
       return stub.fetch(request);
     }
 
-    // =====================================
-    // PUBLIC TUNNEL ROUTING
+    // --------------------------------------
+    // PUBLIC DOMAIN ROUTING
     // demo.astrahost.bond
-    // =====================================
+    // --------------------------------------
 
     const suffix = `.${DOMAIN}`;
 
@@ -153,31 +181,26 @@ export default {
 
     const name = host.slice(0, -suffix.length);
 
-    // Only one-level subdomains
-    if (
-      !name ||
-      name.includes(".") ||
-      !validName(name)
-    ) {
+    // Preserve nested subdomains such as
+    // service.tunnel.astrahost.bond.
+    // They are not Astra Tunnel hostnames.
+    if (name.includes(".")) {
+      return fetch(request);
+    }
+
+    if (!validName(name)) {
       return new Response("Invalid subdomain", {
         status: 404
       });
     }
 
-    // Existing AstraHost services
-    // Never allocate these names to tunnels.
+    // Existing AstraHost services:
+    // Pass requests to their original origin.
     if (isReserved(name)) {
-      return new Response(
-        "This subdomain is reserved for AstraHost services.",
-        {
-          status: 404,
-          headers: {
-            "Content-Type": "text/plain; charset=utf-8"
-          }
-        }
-      );
+      return fetch(request);
     }
 
+    // Forward to tunnel Durable Object
     const id = env.TUNNELS.idFromName(name);
     const stub = env.TUNNELS.get(id);
 
@@ -185,40 +208,55 @@ export default {
   }
 };
 
-// =====================================
+// ==========================================
 // DURABLE OBJECT
-// =====================================
+// ==========================================
 
 export class TunnelDO {
   constructor(ctx, env) {
     this.ctx = ctx;
     this.env = env;
+
+    // Pending HTTP requests
     this.pending = new Map();
   }
+
+  // ----------------------------------------
+  // FETCH
+  // ----------------------------------------
 
   async fetch(request) {
     const url = new URL(request.url);
 
-    // ===================================
-    // WEBSOCKET AGENT CONNECTION
-    // ===================================
+    // --------------------------------------
+    // AGENT WEBSOCKET CONNECTION
+    // --------------------------------------
 
     if (
       url.hostname === `gateway.${DOMAIN}` &&
       url.pathname === "/connect"
     ) {
-      const pair = new WebSocketPair();
+      if (
+        request.method !== "GET" ||
+        request.headers.get("Upgrade")?.toLowerCase()
+          !== "websocket"
+      ) {
+        return new Response("WebSocket required", {
+          status: 426
+        });
+      }
 
-      const client = pair[0];
-      const server = pair[1];
-
-      // Replace previous agent
+      // Replace previous connection
       for (const ws of this.ctx.getWebSockets()) {
         try {
-          ws.close(1012, "Replaced by new connection");
+          ws.close(1012, "New tunnel connection");
         } catch {}
       }
 
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+
+      // Enable Durable Object WebSocket hibernation
       this.ctx.acceptWebSocket(server);
 
       server.serializeAttachment({
@@ -232,13 +270,16 @@ export class TunnelDO {
       });
     }
 
-    // ===================================
-    // FIND ACTIVE AGENT
-    // ===================================
+    // --------------------------------------
+    // FIND CONNECTED AGENT
+    // --------------------------------------
 
     const agent = this.ctx.getWebSockets().find(ws => {
       try {
-        return ws.deserializeAttachment()?.role === "agent";
+        return (
+          ws.readyState === 1 &&
+          ws.deserializeAttachment()?.role === "agent"
+        );
       } catch {
         return false;
       }
@@ -250,9 +291,25 @@ export class TunnelDO {
       });
     }
 
-    // ===================================
-    // READ HTTP REQUEST
-    // ===================================
+    // --------------------------------------
+    // REQUEST LIMITS
+    // --------------------------------------
+
+    const contentLength = Number(
+      request.headers.get("Content-Length") || 0
+    );
+
+    if (contentLength > MAX_BODY) {
+      return new Response("Request too large", {
+        status: 413
+      });
+    }
+
+    if (this.pending.size >= MAX_PENDING) {
+      return new Response("Too many pending requests", {
+        status: 503
+      });
+    }
 
     const body = await request.arrayBuffer();
 
@@ -261,6 +318,10 @@ export class TunnelDO {
         status: 413
       });
     }
+
+    // --------------------------------------
+    // PREPARE REQUEST FRAME
+    // --------------------------------------
 
     const id = crypto.randomUUID();
     const headers = {};
@@ -292,9 +353,9 @@ export class TunnelDO {
       body: encodeBase64(new Uint8Array(body))
     };
 
-    // ===================================
-    // SEND REQUEST TO GO CLIENT
-    // ===================================
+    // --------------------------------------
+    // SEND TO GO CLIENT
+    // --------------------------------------
 
     let result;
 
@@ -303,7 +364,7 @@ export class TunnelDO {
         const timer = setTimeout(() => {
           this.pending.delete(id);
           reject(new Error("Request timeout"));
-        }, 25000);
+        }, REQUEST_TIMEOUT);
 
         this.pending.set(id, {
           resolve,
@@ -319,17 +380,17 @@ export class TunnelDO {
           reject(error);
         }
       });
-    } catch {
-      return new Response("Tunnel request timeout", {
+    } catch (error) {
+      return new Response("Tunnel request failed", {
         status: 504
       });
     }
 
-    // ===================================
-    // BUILD HTTP RESPONSE
-    // ===================================
+    // --------------------------------------
+    // VALIDATE RESPONSE
+    // --------------------------------------
 
-    const status = result.status || 502;
+    const status = result.status;
 
     if (
       !Number.isInteger(status) ||
@@ -357,6 +418,10 @@ export class TunnelDO {
       });
     }
 
+    // --------------------------------------
+    // BUILD RESPONSE HEADERS
+    // --------------------------------------
+
     const safeHeaders = new Headers();
 
     for (const [key, value] of Object.entries(
@@ -378,7 +443,11 @@ export class TunnelDO {
       safeHeaders.set(key, value);
     }
 
-    const emptyBodyStatuses = [204, 205, 304];
+    const emptyBodyStatuses = [
+      204,
+      205,
+      304
+    ];
 
     return new Response(
       emptyBodyStatuses.includes(status)
@@ -391,9 +460,9 @@ export class TunnelDO {
     );
   }
 
-  // =====================================
-  // WEBSOCKET MESSAGE HANDLER
-  // =====================================
+  // ----------------------------------------
+  // WEBSOCKET MESSAGE
+  // ----------------------------------------
 
   async webSocketMessage(ws, message) {
     let frame;
@@ -408,7 +477,10 @@ export class TunnelDO {
       return;
     }
 
-    if (frame.type !== "response") {
+    if (
+      frame.type !== "response" ||
+      typeof frame.id !== "string"
+    ) {
       return;
     }
 
@@ -424,13 +496,33 @@ export class TunnelDO {
     pending.resolve(frame);
   }
 
+  // ----------------------------------------
+  // WEBSOCKET CLOSE
+  // ----------------------------------------
+
   async webSocketClose(ws, code, reason) {
     this.failPending("Tunnel disconnected");
+
+    try {
+      ws.close(code, reason);
+    } catch {}
   }
+
+  // ----------------------------------------
+  // WEBSOCKET ERROR
+  // ----------------------------------------
 
   async webSocketError(ws, error) {
     this.failPending("Tunnel connection error");
+
+    try {
+      ws.close(1011, "Internal error");
+    } catch {}
   }
+
+  // ----------------------------------------
+  // FAIL PENDING REQUESTS
+  // ----------------------------------------
 
   failPending(message) {
     for (const [id, item] of this.pending) {
