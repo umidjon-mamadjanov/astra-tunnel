@@ -7,7 +7,7 @@ workers_dev = true
 
 routes = [
   { pattern = "gateway.astrahost.bond/*", zone_name = "astrahost.bond" },
-  { pattern = "*.tunnel.astrahost.bond/*", zone_name = "astrahost.bond" }
+  { pattern = "*.astrahost.bond/*", zone_name = "astrahost.bond" }
 ]
 
 [[durable_objects.bindings]]
