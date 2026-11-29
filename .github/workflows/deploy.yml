@@ -1,3 +1,4 @@
+
 name: Deploy Astra Tunnel Gateway
 
 on:
@@ -20,6 +21,4 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           wranglerVersion: "4"
-          workingDirectory: "./gateway"
-          command: deploy
-          
+          command: deploy --config gateway/wrangler.toml
